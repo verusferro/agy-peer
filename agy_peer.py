@@ -43,6 +43,11 @@ def wait_command(server_pid, run_dir=RUN_DIR):
     return f"python3 {run_dir}/agy_peer.py wait --server {server_pid}"
 
 
+def valid_conversation(text):
+    """The id if it is safe in a file name, else "": listeners are sandboxed, this server is not."""
+    return text if re.fullmatch(r"[\w-]{1,128}", text) else ""
+
+
 def conv_file(conversation):
     """Armed state of one agy conversation, for the Stop hook (which knows only the conversation id)."""
     return os.path.join(RUN_DIR, f"conv-{conversation}.json")
@@ -88,6 +93,8 @@ class Bridge:
         self.last_activity = int(time.time() * 1000)
         self.delivered_at = 0
         self.wakes = {}  # sender pid -> recent message times, see spend()
+        self.sent = {}  # peer pid -> when agy last messaged it, see attended()
+        self.joined = False  # a conversation called a tool or armed a listener, so someone will read the inbox
 
     # ---- omp mesh ---------------------------------------------------------
     def emit(self, message, tunnel=None):
@@ -116,8 +123,11 @@ class Bridge:
 
     def publish(self):
         if self.conversation:
-            write_atomic(conv_file(self.conversation), json.dumps(
-                {"server": self.pid, "armed": self.waiter is not None, "delivered_at": self.delivered_at}))
+            try:
+                write_atomic(conv_file(self.conversation), json.dumps(
+                    {"server": self.pid, "armed": self.waiter is not None, "delivered_at": self.delivered_at}))
+            except OSError as error:  # e.g. /tmp full: only the Stop hook misses out, messages must still flow
+                log(f"state file: {error}")
         self.emit({"t": "state", "state": {
             "project": self.cwd, "sessionFile": None, "sessionId": self.conversation, "cwd": self.cwd,
             "status": "idle" if self.waiter else "running", "lastActivity": self.last_activity,
@@ -185,15 +195,17 @@ class Bridge:
             progress = message.get("progress", False)
             if message["to"] != MAIN:
                 return self.receipt(message, "failed", f"agy has no agent {message['to']!r}; address its main agent (agent://{self.pid}).")
-            # A progress note ("on it") rides along with the real answer instead of waking agy on its own.
-            if not progress and not self.spend(message["fromPid"]):
-                return self.receipt(message, "failed",
-                                    f"Refused: agy accepts at most {WAKE_BUDGET} messages per {WAKE_WINDOW // 60} minutes from one peer until its user types.")
+            if not self.joined:
+                return self.receipt(message, "failed", "This agy session has not joined the mesh yet (no listener armed, no peer tool used).")
             sender = str(message["fromPid"]) + ("" if message["from"] == MAIN else f"/{message['from']}")
             if progress:  # only the latest progress note per sender matters
                 self.inbox = [m for m in self.inbox if not (m["progress"] and m["from"] == sender)]
             if len(self.inbox) >= MAX_INBOX:
                 return self.receipt(message, "failed", f"agy's inbox is full ({MAX_INBOX} unread messages).")
+            # A progress note ("on it") rides along with the real answer instead of waking agy on its own.
+            if not progress and not self.spend(message["fromPid"]):
+                return self.receipt(message, "failed",
+                                    f"Refused: agy accepts at most {WAKE_BUDGET} messages per {WAKE_WINDOW // 60} minutes from one peer until its user types.")
             title = self.peers.get(message["fromPid"], {}).get("title")
             self.inbox.append({"from": sender, "title": title, "body": message["body"], "progress": progress})
             printed = None if progress else self.flush()
@@ -207,12 +219,18 @@ class Bridge:
             woken = await asyncio.wait_for(asyncio.shield(printed), 5)
         self.receipt(message, "woken" if woken else "injected", tunnel=tunnel)
 
+    def attended(self, pid):
+        """Start a peer's count over if the user typed within a window after agy last messaged it."""
+        typed = self.summary("typed") or 0
+        if pid in self.sent and 0 <= typed - self.sent[pid] < WAKE_WINDOW:
+            self.wakes[pid] = [at for at in self.wakes.get(pid, []) if at > typed]
+
     def spend(self, pid):
         """omp's WakeBudget, mirrored: one peer wakes agy at most WAKE_BUDGET times per window;
-        typing in agy starts every peer's count over."""
+        typing in agy starts the count over for peers it recently messaged."""
+        self.attended(pid)
         now = time.time()
-        typed = self.summary("typed") or 0
-        recent = [at for at in self.wakes.get(pid, []) if now - at < WAKE_WINDOW and at > typed]
+        recent = [at for at in self.wakes.get(pid, []) if now - at < WAKE_WINDOW]
         self.wakes[pid] = recent
         if len(recent) >= WAKE_BUDGET:
             return False
@@ -236,8 +254,8 @@ class Bridge:
 
     async def on_waiter(self, reader, writer):
         try:  # first line: the agy conversation that armed this listener (its ANTIGRAVITY_CONVERSATION_ID)
-            conversation = (await asyncio.wait_for(reader.readline(), 2)).decode().strip()
-        except (TimeoutError, OSError, UnicodeDecodeError):
+            conversation = valid_conversation((await asyncio.wait_for(reader.readline(), 2)).decode().strip())
+        except (TimeoutError, OSError, ValueError):
             conversation = ""
         old = self.waiter
         if old and not old.is_closing():
@@ -251,12 +269,14 @@ class Bridge:
             self.forget_conversation()
             self.conversation = conversation
         self.waiter = writer
-        if not self.flush():
-            self.publish()
+        self.joined = True
+        line = b""
         try:
+            if not self.flush():
+                self.publish()
             line = await reader.readline()  # "ack" once it printed a batch; EOF if killed or handed off
-        except OSError:
-            line = b""
+        except Exception as error:  # always reach the cleanup below, or a dead listener swallows messages
+            log(f"listener: {error!r}")
         batch, printed = self.unacked.pop(writer, (None, None))
         if batch is not None:
             acked = line.strip() == b"ack"
@@ -285,7 +305,10 @@ class Bridge:
         ]
 
     def footer(self):
-        armed = "Listener armed." if self.waiter else f"No listener armed: run `{self.wait_cmd}` as a background command."
+        waiting = sum(not m["progress"] for m in self.inbox)
+        armed = "Listener armed." if self.waiter else (
+            (f"{waiting} unread message(s) waiting. " if waiting else "")
+            + f"No listener armed: run `{self.wait_cmd}` as a background command.")
         return f"\n\nYou are peer {self.pid}. {armed}"
 
     async def call(self, name, args):
@@ -306,6 +329,8 @@ class Bridge:
             pid, to = parse_address(args["to"])
             if pid not in self.peers or pid == self.pid:
                 return f"No live peer {args['to']}. Check `peers`." + self.footer(), True
+            self.attended(pid)  # settle typing since the previous send before moving its timestamp
+            self.sent[pid] = time.time()
             message_id = str(uuid.uuid4())
             future = asyncio.get_running_loop().create_future()
             self.pending[message_id] = future
@@ -331,7 +356,8 @@ class Bridge:
         if method == "tools/list":
             return {"tools": self.tools()}
         if method == "tools/call":
-            conversation = (params.get("_meta") or {}).get("antigravity.google/conversation_id")
+            self.joined = True
+            conversation = valid_conversation((params.get("_meta") or {}).get("antigravity.google/conversation_id") or "")
             if conversation and not self.conversation:  # later tool calls may be subagents; the listener decides
                 self.conversation = conversation
                 self.publish()
@@ -370,7 +396,8 @@ class Bridge:
                 asyncio.create_task(self.respond(request))
         finally:
             server.close()
-            os.unlink(self.sock)
+            with contextlib.suppress(FileNotFoundError):  # Python 3.13+ removes it on close
+                os.unlink(self.sock)
             self.forget_conversation()
 
     def forget_conversation(self):
@@ -462,7 +489,7 @@ def stop_hook():
     event = json.load(sys.stdin)
     decision = {"decision": "allow"}
     conversation = event.get("conversationId") or ""
-    if (private_run_dir() and re.fullmatch(r"[\w-]+", conversation) and event.get("terminationReason") == "NO_TOOL_CALL"
+    if (private_run_dir() and valid_conversation(conversation) and event.get("terminationReason") == "NO_TOOL_CALL"
             and not event.get("continuationActive") and os.path.lexists(conv_file(conversation))):
         deadline = time.time() + 2  # a listener started at the end of the turn may still be connecting
         while True:
